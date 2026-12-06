@@ -41,8 +41,9 @@ repo/
 │   ├── state_explore/              # 槽位 2：直接驱动 core/fsm 的有界 BFS 穷举 + Trace Validation 适配
 │   ├── fuzz_sym/                   # 槽位 3：统一 Harness（PBT + 覆盖率 Fuzz + 有界符号执行）
 │   ├── drt_proof/                  # 槽位 4：spec/proofs 与 core/policy 的差分随机测试（DRT）桥接
-│   ├── sim_concurrency/            # 槽位 5：DST+Swarm 仿真、线程调度、Cancel-Safety、CrashFs、多后端差分神谕
-│   └── contracts_mutants/          # 槽位 6：DB 隔离级/CAS 异常测试、OS 逃逸红队契约、变异测试与反空洞负例
+│   ├── sim_concurrency/            # 槽位 5：DST+Swarm、并发调度、Cancel-Safety、CrashFs、差分神谕、Hyperproperty、升级混跑
+│   ├── contracts_mutants/          # 槽位 6：DB 隔离级/CAS、Port 契约集、OS 逃逸红队契约、变异测试与反空洞负例
+│   └── counterexamples/            # CEGIS 永久回归反例库（历史验证器/线上反例不可删除，防改 B 坏 A）
 │
 └── docs/adr/                       # 架构与不变量变更决策记录
 ```
@@ -79,6 +80,8 @@ shell/  ───▶  ports/  ───▶  core/  (内部顺序: fsm ──▶ 
 | `transition.*` | 唯一纯函数入口 `step(state, input) -> Result<(next_state, effects[]), err>`；跨 I/O 流程拆成 `BeginX -> Effect::DoX -> CommitX(epoch, outcome)` | 任何直接 I/O、时钟读取、随机数、静默吞错或隐式降级 |
 | `invariants.*` | 可执行纯函数 `check_invariants(state)`，每条断言绑定 `spec/invariants.md` 的编号（如 `INV-S1`） | 仅在单元测试里才存在的私有拷贝（必须让 BFS、DST 和生产关键路径复用同一份定义） |
 
+**选型边界（显式 FSM vs 轻量 Effect 编排）**：凡需要持久化落盘、跨版本滚动升级或做 BFS 状态哈希去重的核心实体，统一用上述显式 5 文件 FSM（天然可 `Clone + Eq + Hash + Serialize`）；仅用于纯内存多步编排且主要靠 DST 确定性仿真验证的 Saga/Workflow，可用语言自带生成器或无运行时依赖的轻量 `Effect` + 可插拔 Handler 减少手写状态拆分。
+
 ---
 
 ## 四、薄外壳的 3 步标准执行协议（Persist-Before-Effect）
@@ -112,7 +115,7 @@ FVDD 天然适配多 Provider / 多 Port 架构（多存储、多运行时、多
 
 ---
 
-## 六、不变量台账模板（`spec/invariants.md`）
+## 六、不变量台账、跨模块合约与版本演进（`spec/invariants.md`）
 
 用一张统一台账把业务底线、模型、代码断言与 CI 门禁串联起来；**每条不变量同时保留业务人话与精确规约**，业务方不懂 DDD 或形式化符号也能直接审阅与拍板：
 
@@ -121,8 +124,28 @@ FVDD 天然适配多 Provider / 多 Port 架构（多存储、多运行时、多
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | INV-S1 | Safety | 已被踢下线的旧机器绝不能再篡改数据 | `req.fence < state.fence` 时写入必被拒绝 | core/fsm/lease | 槽位 2 (BFS) + 槽位 5 (DST) | test_neg_stale_fence |
 | INV-L1 | Liveness | 迁移中途断网最终必能恢复运行或清理掉，不会永久卡死 | 公平调度下，`Migrating` 终将收敛至 `Running` 或 `Destroyed` | core/fsm/lifecycle | 槽位 2 (TLA+ 活性) | test_neg_stuck_migrate |
-| INV-SEC1 | Security | 任何客户绝不能看到或改动其他客户的数据 | 租户 A 的凭证永不能读取或变更租户 B 的资源 | core/policy/auth | 槽位 1 (Capability) + 槽位 4 (Lean 4 DRT) | test_neg_cross_tenant |
+| INV-SEC1 | Security | 任何客户绝不能看到、改动，或通过报错/缓存感知其他客户的数据 | 访问控制 + 双轨迹非干扰（租户 B 任意操作不改变租户 A 观测输出） | core/policy/auth | 槽位 1 + 槽位 4 (Lean 4) + 槽位 5 (双轨迹) | test_neg_cross_tenant |
+| INV-UPG1 | Upgrade | 滚动升级与升级失败回滚不丢状态、不破坏正在运行的实例 | `migrate(s_v1)` 必满足 `invariants_v2`；v1/v2 混跑不违反 Safety | core/fsm/lifecycle | 槽位 5 (升级透镜 + 混跑测试) | test_neg_v1_v2_drift |
 ```
+
+### 1. 跨模块 Assume-Guarantee 合约
+多子系统交互时避免联合穷举爆炸与“夹缝漏检”，在台账附一张模块合约表，分别验证各模块满足自身 `Guarantees`，再校验上游 `Guarantees ⇒ 下游 Assumes`：
+
+```markdown
+| 模块 | Assumes（依赖上游保证） | Guarantees（自身对外保证） |
+| :--- | :--- | :--- |
+| `core/fsm/volume` | 生命周期模块在 `VolumeAttached` 时绝不发 `Destroy` | 同一逻辑卷任意时刻至多归属一个有效 `fence_token` |
+```
+
+### 2. 跨版本滚动升级透镜（Schema-Evolution）
+凡涉及持久化状态或跨节点协议的版本演进，显式定义 `migrate: State_v1 -> State_v2`（及必要时的 `downgrade`），并在 `verify/sim_concurrency/` 验证两条铁律：
+- **迁移保不变式**：任意合法 `v1` 状态经 `migrate` 后必通过 `check_invariants_v2`；
+- **混跑兼容**：模拟 `v1` 与 `v2` 节点同时读写同一份存储/消息流，确认不破坏 Safety 且回滚不丢关键围栏字段。
+
+### 3. Hyperproperty 双轨迹自组合测试（防隐蔽侧信道与优化失真）
+在 `core/` 纯核上同时驱动两份实例 `sys1`、`sys2` 做最小成本双轨迹验证：
+- **真跨租户非干扰**：`sys1` 只喂租户 A 的随机操作流，`sys2` 喂相同 A 操作流 + 任意穿插租户 B 操作；每步断言租户 A 在两实例里的返回值、错误码（防 `404` vs `403` 泄漏）与状态投影完全一致；
+- **透明性与优化等价**：正常流 vs 中途随机插休眠唤醒/重启流，或朴素参考核 vs 激进优化核，断言观测输出恒等。
 
 ---
 
