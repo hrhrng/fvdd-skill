@@ -1,0 +1,120 @@
+---
+name: verification-driven-design
+description: >-
+  Language-agnostic methodology for Formal-Verification-Driven Design (FVDD / VGD / PDD).
+  Use when designing an FVDD project/repository structure, auditing implicit state machines,
+  or refactoring stateful, concurrent, distributed, storage, security, or policy-critical
+  systems into verification-friendly architectures (Sans-I/O / Functional Core) backed by
+  an orthogonal, risk-tiered verification matrix. 当用户要求设计 FVDD 项目结构与目录分层、
+  穷举隐式状态机、重构为形式化验证友好代码、设计形式化验证体系或 CI 门禁时激活。
+---
+
+# 形式化验证驱动设计（Verification-Driven Design / FVDD）
+
+通过架构约束、静态边界与自动化验证器，把关键不变量交由编译器与数学证明器守卫，而不是依赖人工 Code Review 碰运气。遵循两项纪律：
+- **正交分层（Orthogonal Layering）**：每一层验证只瞄准其他层抓不到的独立故障类，**同一槽位不重复维护重叠工具**。
+- **按风险分级（Risk-Tiered Assurance）**：普通逻辑用低成本自动化门禁；只有“一票否决”的核心（鉴权、隔离、GC、共识、资金/配额）才引入定理证明等重武器。
+
+## 适用边界与裁剪原则（切忌教条照搬）
+
+先按项目形态判断投入级别，**死守核心隔离原则，灵活裁剪目录与工具**：
+
+- **强推荐全套**：云基础设施/沙箱控制面、存储引擎、分布式调度/共识、权限/安全网关、交易/账务等高危有状态系统。
+- **只用轻量版**：常规后端业务服务（抽纯状态核 + 类型边界 + 属性测试即可，不必强上独立 `ports/`、TLA+ 或 Lean 4）。
+- **不推荐强套**：早期快速试错的 MVP、一次性脚本、纯展示型 UI（需求频繁变动时过早形式化会拖慢迭代）。
+- **老项目切忌硬改目录**：已有大型仓库无需推倒重命名成 `spec/core/ports/shell/verify`；只要在现有包结构内做到**纯核零 I/O 单向依赖 + 先落盘后副作用 + 不变量单一真源**，即为正宗 FVDD。
+
+---
+
+## 阶段一：显性化隐式状态与不变量台账
+
+动手设计结构、建模或重构之前，先完成隐式状态盘点并建立 `spec/invariants.md` 台账：
+
+1. **清点隐式状态机**：
+   - 靠多个布尔值、可空字段、枚举组合或集合成员关系隐式编码的生命周期阶段；
+   - 跨越 I/O 或异步挂起点（`await`）中途放锁 / 放事务的临界区；
+   - 重试/幂等表、租约、队列、GC/引用计数图、多步通信协议；
+   - 任何使用物理墙钟（wall clock）裁决状态先后或陈旧性的逻辑。
+2. **按 CALM 原则划分协调边界**：
+   - **单调迁移**（半格 / Join-Semilattice：递增 epoch、fence token、墓碑标记、安全/隔离等级只升不降）→ 无需全局强协调即可安全合并/复制。
+   - **非单调判定**（“已无引用可 GC”、“配额未超上限”、“唯一持有者”）→ 必须收口到单一原子协调点（单语句 CAS / 可串行化事务 / 单写者锁）。
+3. **写死并编号三类显式不变量**（统一记入 `spec/invariants.md`）：
+   - **Safety（`INV-S*`）**：绝对不允许到达的非法状态。
+   - **Liveness（`INV-L*`）**：在公平调度下必须最终收敛的状态（无死锁、无活锁、无永久僵尸资源泄漏）。
+   - **Security / Non-interference（`INV-SEC*`）**：租户隔离、密钥零外泄、权限与隔离等级永不降级。
+
+---
+
+## 阶段二：设计 FVDD 项目结构（5 环拓扑 + Sans-I/O）
+
+按**可验证性信任边界与确定性衰减环**组织仓库目录（完整目录模板、DDD→FVDD 渐进迁移、项目规模裁剪与反模式清单见 [references/project-structure.md](./references/project-structure.md)）：
+
+```text
+repo/
+├── spec/       # [Ring 0] invariants.md 台账、protocol/ (TLA+/Quint)、proofs/ (Lean 4)
+├── core/       # [Ring 1] 确定性纯核：types/ | codec/ | policy/ | fsm/<subsys>/
+├── ports/      # [Ring 2] 极薄抽象端口契约（CAS 存储、时钟/随机注入、能力句柄接口）
+├── shell/      # [Ring 3] 薄命令式外壳：runtime/ | storage/ | transport/ | os_adapter/
+└── verify/     # [Ring 4] 独立 6 槽位验证套件（dev/test 依赖，不污染生产构建）
+```
+
+### 1. 依赖方向铁律（单向无环 DAG）
+- `shell/ -> ports/ -> core/`（`core/` 内部：`fsm -> policy & codec -> types`）；`verify/` 独立位于测试顶层。
+- **`core/` 零外部世界依赖**：通过构建依赖图 + Linter 静态禁止 `core/` 导入 `shell/`、异步运行时、网络、文件系统、数据库、系统时钟、随机数及遍历无序的哈希集合。
+- **所有存储后端共用同一份 `core/fsm/`**：禁止在 `shell/storage/*` 各自写状态流转逻辑。
+
+### 2. 确定性核心规范（`core/`）
+每个有状态子系统在 `core/fsm/<subsystem>/` 下固定拆为 **5 个同构文件**：`state`（仅放影响分支的极简可哈希离散字段）、`input`（命令/回执/离散超时与崩溃事件）、`effect`（声明式副作用清单，必带 `op_id`/`fence_token`）、`transition`（唯一纯函数 `step(state, input) -> Result<(next_state, effects[]), err>`）、`invariants`（可执行 `check_invariants(state)`，供穷举/仿真/生产三处复用）。
+- **两阶段显式拆分**：把所有“放锁做 I/O 再重拿锁”拆为 `BeginOp -> Effect::DoIO -> CommitOp(epoch, outcome)`。
+- **逻辑时钟定序**：一切覆盖与陈旧裁决使用单调 Epoch / Lamport / HLC；物理时钟仅用于观测与近似超时。
+- **边界加固**：`core/codec/` 坚持 **Parse, Don't Validate（LangSec）**（不可信字节一次性解析为规范 AST，禁止二次解析）；`core/types/` 用 **Capability / Taint**（`VerifiedTenantScope`、受限目录句柄、不可序列化 `Secret`）消灭隐式全局权限。
+
+### 3. 薄外壳执行协议（`shell/runtime/`：Persist-Before-Effect）
+1. **原子提交**：在单语句 CAS 或可串行化事务内读状态 → 调 `core/fsm::step()` → 将 `next_state` 与待执行 `effects`（Outbox）**一起原子落盘**；冲突则重试，绝不先执行外部 Effect 再落盘。
+2. **锁外幂等执行**：提交后再异步执行已落盘的 `Effect`，携带幂等键与单调 `fence_token`。
+3. **回执再入与恢复**：结果包装为 `Input::IoOutcome` 喂回 `step()`；崩溃或异步取消后扫描持久化 Outbox 自动恢复。
+
+---
+
+## 阶段三：搭建 6 槽位正交验证矩阵
+
+按子系统风险等级选择所需槽位；**同一槽位内只选一套主工具，禁止堆砌重叠栈**。各语言具体工具映射与防重叠剪枝见 [references/tooling.md](./references/tooling.md)。
+
+| 槽位 | 瞄准的故障类 | 语言无关的做法 | 启用级别 |
+| :--- | :--- | :--- | :--- |
+| **1. 静态与结构门禁** | 核内混入 I/O、隐式权限、二次解析走私、协议乱序 | 模块依赖边界 Lint、禁用 API 清单、能力令牌 / 污点 / 状态类型 | 必选（全仓核心） |
+| **2. 状态机与协议穷举** | 可达非法状态、跨节点竞态、崩溃恢复故障、活性失效 | 直接驱动真实 `core/fsm/` 的**代码级有界 BFS 穷举** + 跨进程/崩溃/活性全局协议模型检验（TLA+ / Quint）+ **Trace Validation** | 必选（有状态/分布式） |
+| **3. 单函数与解析器边界** | 算术溢出、panic、解析器绕过、畸形字节流 | **单一统一 Harness** 同时驱动属性测试（PBT）、覆盖率引导 Fuzzing 与有界符号/模型检验（专打 `core/codec` 与 `core/policy`） | 必选（所有边界解析与守卫） |
+| **4. 无界数学证明** | 仅在无界规模（$N \ge 4$ 节点、任意深度 DAG、任意规则集）才暴露的漏洞 | 只选**一套**定理证明器（优先 **Lean 4**）：在 `spec/proofs/` 写极简可执行规约并做无界归纳证明，用 **DRT（差分随机测试）** 对齐生产代码（或直接从纯核提取验证） | 仅限一票否决核心 |
+| **5. 并发、取消、掉电与等价性** | 线程内存序交错、异步半途取消泄漏、未 `fsync` 掉电损坏、多后端分叉 | 受控并发调度/内存模型检查 + **逐 `await` 挂起点强制取消（Cancel-Safety）测试** + 种子确定性仿真（DST + Swarm）+ 掉电乱序子集存储测试 + 多后端**差分神谕（Differential Oracle）** + 蜕变与线性一致性检查 | 按子系统特征选用 |
+| **6. 外壳现实与测试质量守门** | DB 隔离级异常（Write Skew）、真实 OS 沙箱逃逸、高覆盖“水测试”、生产静默损坏 | SQL 隔离级/CAS 异常测试 + **真实内核/OS 安全契约测试** + 核心守卫**变异测试（Mutation Testing）** + 生产期常开轻量 `invariant()` fail-fast 断言 | 必选（持久化/安全边界） |
+
+---
+
+## 阶段四：反空洞双验（强制步骤）
+
+永远不要仅凭“绿灯”信任任何新规约、模型或测试，必须执行双验：
+
+1. **正向验证**：修复后的代码与模型全部通过不变量检查。
+2. **负向复现（故障注入）**：故意破坏一条关键守卫（删掉围栏检查、放开越权校验、回退补丁或跑变异测试），确认验证器**必定失败并输出最小反例**。
+
+若故意破坏不变量后检查仍然通过，说明规约或测试是空洞的（vacuous），必须先修复神谕再继续。
+
+---
+
+## 阶段五：锁死 CI 门禁与 PR 隐式状态雷达
+
+- **PR 必过快门禁**：结构与依赖 Lint、纯核 BFS 状态图穷举、差分神谕、异步取消安全、快速属性/有界检查。
+- **定时/夜间深门禁**：长时覆盖率引导 Fuzzing、高 seed 数量 DST Swarm 仿真、全量 TLA+/Lean 证明重跑、变异测试、真实 OS/内核逃逸契约测试。
+- **PR 隐式状态雷达**：凡 PR 在 `core/` 新增布尔/可空阶段字段、墙钟比较，或在 `shell/` 新增跨 I/O 放锁，要求映射至显式状态机与 `spec/invariants.md` 并补齐门禁后才允许合入。
+
+---
+
+## 验收清单
+
+完成一次 FVDD 架构设计、审计或重构前，逐项核对：
+- [ ] 仓库结构满足 `spec / core / ports / shell / verify` 边界，且 `core/` 零 I/O/时钟/RNG 依赖已被静态 Lint 锁死。
+- [ ] 每个有状态子系统均收口到 `core/fsm/<subsys>/` 的 5 文件结构，外壳遵循 Persist-Before-Effect（CAS + Outbox）协议。
+- [ ] `spec/invariants.md` 中每条 Safety / Liveness / Security 不变量都映射到至少一道自动化门禁，且同一槽位无工具重叠。
+- [ ] 每条新规约、模型或门禁均通过“负向故障注入复现”双验。
+- [ ] 薄壳到真实数据库/操作系统的假设（事务隔离、取消安全、掉电顺序、OS 隔离）均有显式契约测试验证。
