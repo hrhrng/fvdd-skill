@@ -17,8 +17,8 @@ repo/
 │   ├── types/                      # 强类型安全原语：Capability Token、污点/密级类型、单调格、逻辑时钟
 │   ├── codec/                      # LangSec 边界解析器（Parse, Don't Validate）：不可信字节 -> 规范 AST
 │   ├── policy/                     # 纯决策函数（鉴权、配额、隔离升级、路由）——无状态，最适合无界证明
-│   └── fsm/                        # 显式状态机（每个有状态子系统一个独立子目录）
-│       └── <subsystem>/
+│   └── fsm/                        # 显式状态机（仅收口 P0 核心；中大型项目按领域分层，严禁平铺数十个文件）
+│       └── <domain>/<subsystem>/   # 如 control/sandbox/、storage/upload_queue/、node/slot_pool/
 │           ├── state.*             # 极简可哈希状态（仅放影响分支的离散字段）
 │           ├── input.*             # 外部命令 + I/O 回执 + 离散超时/崩溃事件
 │           ├── effect.*            # 声明式副作用指令（只描述“做什么”，绝不执行）
@@ -101,7 +101,7 @@ shell/  ───▶  ports/  ───▶  core/  (内部顺序: fsm ──▶ 
 
 ## 五、多 Provider / Port 契约与确定性 Fallback
 
-FVDD 天然适配多 Provider / 多 Port 架构（多存储、多运行时、多云/多模型）：多个适配器共用同一份 `core/fsm`，且天然构成免费的多后端差分神谕。为避免 `ports/` 沦为“抹平差异的最低公分母抽象”，必须守住 3 条契约：
+FVDD 天然适配多 Provider / 多 Port 架构（多存储、多运行时、多云/多模型）：多个适配器共用同一份 `core/fsm`，且天然构成免费的多后端差分神谕（**即使生产只用单一数据库，也强烈建议配一个 ~100 行纯内存 `HashMap` 参考 Port 与真实 DB 组成“2 后端差分神谕”**）。为避免 `ports/` 沦为“抹平差异的最低公分母抽象”，必须守住 3 条契约：
 
 1. **按决策语义分级 `IoOutcome`（未知一律 Fail-Closed 判 `Ambiguous`）**：
    - Port 不得把所有错误吞成笼统的 `Err`，至少区分 5 类决策语义：`Succeeded`、`Conflict`（CAS/版本冲突）、`RetryableNotApplied`（确认未触达远端）、`Ambiguous`（超时/断连/502/504/未知异常——远端**可能已生效**）、`PermanentRejected`（远端明确拒绝且未生效）。
@@ -176,4 +176,7 @@ FVDD 天然适配多 Provider / 多 Port 架构（多存储、多运行时、多
 - **状态逻辑多处拷贝**：同一实体的合法跳转校验同时散落在 API 层、Service 层、多个存储后端的 SQL `WHERE` 子句里。
 - **先执行副作用再落盘**：外壳在事务提交前就发 RPC / 写对象存储，或把中间进行态留在内存变量而不写入 `core/fsm/state`。
 - **模型与代码脱节**：`spec/` 里的状态名、动作名与 `core/fsm/` 无法一一对应，导致改代码后模型迅速过期。
-- **断言碎片化**：不变量散落在零散单测里，没有沉淀到 `core/fsm/*/invariants.*` 与 `spec/invariants.md`。
+- **断言碎片化**：不变量散落在零散单测里，没有沉淀到 `core/fsm/*/*/invariants.*` 与 `spec/invariants.md`。
+- **平铺 `fsm/` 或过度建模**：把几十个 P0/P1/P2 状态机无分层平铺在一个目录下，或强行把单次请求/连接缓冲等 P2 瞬态状态塞进形式化纯核；反过来，放任 `shell/` 里长出多 `bool`/`Option<Handle>` 组合（尤其带 `#[allow(clippy::struct_excessive_bools)]`）、不对称清理或槽位复用漏清安全标志。
+- **控制面与数据面混淆**：试图把 `ext4`/块存储/零拷贝/SIMD/GPU 等热点数据面塞进纯核，正确做法是让 `core/fsm/` 只管资源/块/页生命周期控制面，热路径留在 `shell/` 原生实现并通过显式 `Effect` 对接。
+- **空洞 Trace Validation**：运行时轨迹校验只覆盖快乐路径（Happy Path），从不度量 `Ambiguous`/`Rejected`/`Cancel` 故障分支覆盖率，造成虚假绿灯。

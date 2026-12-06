@@ -16,3 +16,10 @@
 - **槽位 4（无界证明）**：选了 **Lean 4** 就不要在同一项目里再并行养 Dafny / Verus / Flux / Coq；若团队完全是纯 Rust 且需要深度验证带内存指针的底层数据结构，再用 Verus 替代 Lean 4，同样坚持“二选一”。
 - **槽位 3（单函数与解析器）**：有界符号执行（Kani / CBMC）只打短路径安全守卫与算术边界；变长协议/文本/归档解析器直接交给覆盖率引导 Fuzzing（libFuzzer / AFL++），不要拿符号执行硬啃复杂解析器。
 - **槽位 2（状态机 vs 全局协议）**：单模块状态机直接用代码级 BFS 跑真实纯核；TLA+ / Quint 只留给跨进程、崩溃恢复、网络分区与全局活性（Liveness）协议，避免重复建模同一份单机状态。
+
+## 跨语言零侵入 FVDD 辅助小工具（可选）
+
+若不想在每个仓库重复手写 Python 架构门禁、账本断链检查与 Trace 校验脚本，可按需搭配零侵入单二进制 CLI（如 [`ilvm`](https://github.com/hrhrng/ilvm)，不侵入生产代码与依赖图）：
+- **台账门禁**：`ilvm ledger-check spec/invariants.md --root .`（查重复 ID、缺失反例与断链路径）；
+- **隐式状态机雷达与纯核门禁**：`ilvm fsm-scan <dir> --core <pure_fsm_dir> --purity-check`（盘点显式状态枚举、抓多 `bool`/`Option` 写点与 `struct_excessive_bools` 压制、校验纯核零 I/O）；
+- **运行时轨迹对账与故障覆盖率**：`ilvm trace-check` / `ilvm trace-coverage`（校验真实 JSONL 日志并阻断“只测快乐路径”的空洞 Trace）。
