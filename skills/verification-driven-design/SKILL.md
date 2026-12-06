@@ -69,10 +69,10 @@ repo/
 - **逻辑时钟定序**：一切覆盖与陈旧裁决使用单调 Epoch / Lamport / HLC；物理时钟仅用于观测与近似超时。
 - **边界加固**：`core/codec/` 坚持 **Parse, Don't Validate（LangSec）**（不可信字节一次性解析为规范 AST，禁止二次解析）；`core/types/` 用 **Capability / Taint**（`VerifiedTenantScope`、受限目录句柄、不可序列化 `Secret`）消灭隐式全局权限。
 
-### 3. 薄外壳执行协议（`shell/runtime/`：Persist-Before-Effect）
-1. **原子提交**：在单语句 CAS 或可串行化事务内读状态 → 调 `core/fsm::step()` → 将 `next_state` 与待执行 `effects`（Outbox）**一起原子落盘**；冲突则重试，绝不先执行外部 Effect 再落盘。
+### 3. 薄外壳与 Port 契约（`shell/runtime/` + `ports/`）
+1. **原子提交（Persist-Before-Effect）**：在单语句 CAS 或可串行化事务内读状态 → 调 `core/fsm::step()` → 将 `next_state` 与待执行 `effects`（Outbox）**一起原子落盘**；冲突则重试，绝不先执行外部 Effect 再落盘。
 2. **锁外幂等执行**：提交后再异步执行已落盘的 `Effect`，携带幂等键与单调 `fence_token`。
-3. **回执再入与恢复**：结果包装为 `Input::IoOutcome` 喂回 `step()`；崩溃或异步取消后扫描持久化 Outbox 自动恢复。
+3. **回执再入、保守分类与确定性 Fallback**：`Input::IoOutcome` 必须显式区分确定拒绝（`Rejected`）与结果未知（`Ambiguous`，超时/断连等未知异常一律 Fail-Closed 归为 `Ambiguous`）；只读操作遇 `Ambiguous` 可按固定顺序确定性 Fallback，有副作用写操作必须先经 `Fence / Idempotent-Replay / Reconcile` 状态收口后再切换或终止。崩溃或异步取消后扫描持久化 Outbox 自动恢复。
 
 ---
 

@@ -96,7 +96,23 @@ shell/  ───▶  ports/  ───▶  core/  (内部顺序: fsm ──▶ 
 
 ---
 
-## 五、不变量台账模板（`spec/invariants.md`）
+## 五、多 Provider / Port 契约与确定性 Fallback
+
+FVDD 天然适配多 Provider / 多 Port 架构（多存储、多运行时、多云/多模型）：多个适配器共用同一份 `core/fsm`，且天然构成免费的多后端差分神谕。为避免 `ports/` 沦为“抹平差异的最低公分母抽象”，必须守住 3 条契约：
+
+1. **按决策语义分级 `IoOutcome`（未知一律 Fail-Closed 判 `Ambiguous`）**：
+   - Port 不得把所有错误吞成笼统的 `Err`，至少区分 5 类决策语义：`Succeeded`、`Conflict`（CAS/版本冲突）、`RetryableNotApplied`（确认未触达远端）、`Ambiguous`（超时/断连/502/504/未知异常——远端**可能已生效**）、`PermanentRejected`（远端明确拒绝且未生效）。
+   - 凡无法 100% 证明请求未产生副作用的异常，**保守归类为 `Ambiguous`**。
+2. **把确定性 Fallback 写进 `core/fsm`，按副作用分两条轨道**：
+   - **只读 / 无副作用操作**：遇 `Ambiguous` 按固定顺序确定性切换下一个 Provider（`A -> B -> Fail`）。
+   - **有副作用写 / 创建操作**：严禁在 `Ambiguous` 后直接切 Provider B；必须先进入确定性收口状态——**可围栏场景**先发 `Effect::Fence(A)` 递增 `fence_token`/吊销旧租约再切 B；**同端场景**带同一 `op_id` 幂等重放或发 `Effect::Query(op_id)` 查明状态后再推进/回退。
+3. **显式能力声明 + 共享 Port 契约测试集（Port Compliance Suite）**：
+   - 不同 Provider 的能力差异（如是否支持 CAS / 条件写 / 特定隔离级）以显式 `ProviderCapabilities` 传入 `core/`，禁止在适配器内部静默降级。
+   - 在 `verify/contracts_mutants/` 为每个 Port 维护一份共享契约测试，**所有 Provider 必须全量通过**，验收其原子性、幂等性与超时/取消行为。
+
+---
+
+## 六、不变量台账模板（`spec/invariants.md`）
 
 用一张统一台账把需求、模型、代码断言与 CI 门禁串联起来，避免“只写模型不落地”或“只写单测缺规约”：
 
@@ -110,7 +126,7 @@ shell/  ───▶  ports/  ───▶  core/  (内部顺序: fsm ──▶ 
 
 ---
 
-## 六、按项目规模裁剪结构（避免杀鸡用牛刀）
+## 七、按项目规模裁剪结构（避免杀鸡用牛刀）
 
 | 项目规模 | 推荐最小结构 | 说明 |
 | :--- | :--- | :--- |
@@ -120,7 +136,7 @@ shell/  ───▶  ports/  ───▶  core/  (内部顺序: fsm ──▶ 
 
 ---
 
-## 七、现有 DDD / 传统分层项目的 4 步渐进迁移（Strangler Fig）
+## 八、现有 DDD / 传统分层项目的 4 步渐进迁移（Strangler Fig）
 
 禁止“停产半年重写”。按以下步骤逐模块绞杀迁移：
 
@@ -131,7 +147,7 @@ shell/  ───▶  ports/  ───▶  core/  (内部顺序: fsm ──▶ 
 
 ---
 
-## 八、结构腐化反模式自查（出现即告警）
+## 九、结构腐化反模式自查（出现即告警）
 
 - **`core/` 被渗透**：核心目录里出现 `async/await`、全局单例、读取环境变量、调用系统时钟或直接写日志。
 - **状态逻辑多处拷贝**：同一实体的合法跳转校验同时散落在 API 层、Service 层、多个存储后端的 SQL `WHERE` 子句里。
