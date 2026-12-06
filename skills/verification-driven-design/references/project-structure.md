@@ -114,14 +114,14 @@ FVDD 天然适配多 Provider / 多 Port 架构（多存储、多运行时、多
 
 ## 六、不变量台账模板（`spec/invariants.md`）
 
-用一张统一台账把需求、模型、代码断言与 CI 门禁串联起来，避免“只写模型不落地”或“只写单测缺规约”：
+用一张统一台账把业务底线、模型、代码断言与 CI 门禁串联起来；**每条不变量同时保留业务人话与精确规约**，业务方不懂 DDD 或形式化符号也能直接审阅与拍板：
 
 ```markdown
-| ID | 类别 | 精确陈述 | 核心归属 | 对应验证槽位与门禁 | 负向反空洞用例 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| INV-S1 | Safety | 已被 fence 隔离的旧节点写入必须被拒绝 | core/fsm/lease | 槽位 2 (BFS) + 槽位 5 (DST) | test_neg_stale_fence |
-| INV-L1 | Liveness | 公平调度下，中断的迁移必最终收敛至 Running 或 Destroyed | core/fsm/lifecycle | 槽位 2 (TLA+ 活性) | test_neg_stuck_migrate |
-| INV-SEC1 | Security | 租户 A 的凭证永不能读取或变更租户 B 的资源 | core/policy/auth | 槽位 1 (Capability) + 槽位 4 (Lean 4 DRT) | test_neg_cross_tenant |
+| ID | 类别 | 业务人话底线 | 精确规约陈述 | 核心归属 | 对应验证槽位与门禁 | 负向反空洞用例 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| INV-S1 | Safety | 已被踢下线的旧机器绝不能再篡改数据 | `req.fence < state.fence` 时写入必被拒绝 | core/fsm/lease | 槽位 2 (BFS) + 槽位 5 (DST) | test_neg_stale_fence |
+| INV-L1 | Liveness | 迁移中途断网最终必能恢复运行或清理掉，不会永久卡死 | 公平调度下，`Migrating` 终将收敛至 `Running` 或 `Destroyed` | core/fsm/lifecycle | 槽位 2 (TLA+ 活性) | test_neg_stuck_migrate |
+| INV-SEC1 | Security | 任何客户绝不能看到或改动其他客户的数据 | 租户 A 的凭证永不能读取或变更租户 B 的资源 | core/policy/auth | 槽位 1 (Capability) + 槽位 4 (Lean 4 DRT) | test_neg_cross_tenant |
 ```
 
 ---
